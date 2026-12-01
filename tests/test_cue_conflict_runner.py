@@ -1,4 +1,4 @@
-from pathlib import Path
+from pathlib import Path, PurePath
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,7 +7,7 @@ import torch
 import yaml
 
 from cue_conflict import runner
-from cue_conflict.protocol import ALL_MODES, DELTA_BASELINE, KIND, PILOT_MODES
+from cue_conflict.protocol import ALL_MODES, DELTA_BASELINE, KIND, PILOT_MODES, _baseline_hashes
 from cue_conflict.scoring import ComparisonIndex, evaluate_candidate
 from kernel_stage_search.cli import load_config
 from kernel_stage_search.protocol import content_hash, file_hash, make_manifest, resolved_identity, write_json
@@ -41,6 +41,20 @@ class RunnerTests(unittest.TestCase):
                          "views": {"fit": "meta-train", "score": "meta-val", "formal": "official-val"},
                          "split_counts": {"meta_train_ids": 3, "meta_val_ids": 3}}
         self.manifest = make_manifest(KIND, self.semantic, {"baseline": str(self.baseline_path)})
+
+    def test_baseline_hashes_with_python_38_path_api(self):
+        checkout = (self.root / "checkout").resolve()
+        checkout.mkdir()
+        baseline = checkout / "baseline.yaml"
+        parent = checkout / "parent.yaml"
+        parent.write_text("BASE: []\n", encoding="utf-8")
+        baseline.write_text("BASE: [parent.yaml, ../baseline.yaml]\n", encoding="utf-8")
+        with patch("cue_conflict.protocol.PROJECT_ROOT", checkout), \
+                patch.object(PurePath, "is_relative_to", side_effect=AttributeError, create=True):
+            hashes = _baseline_hashes(baseline)
+        self.assertEqual(hashes["baseline.yaml"], file_hash(baseline))
+        self.assertEqual(hashes["parent.yaml"], file_hash(parent))
+        self.assertEqual(hashes[str(self.baseline_path.resolve())], file_hash(self.baseline_path))
 
     def test_resumes_after_interrupted_candidate_and_repairs_corrupted_record(self):
         model = ToyModel().eval()

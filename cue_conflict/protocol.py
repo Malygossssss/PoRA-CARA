@@ -79,7 +79,10 @@ def _baseline_hashes(path):
     pending = [Path(path)]
     while pending:
         path = pending.pop().resolve()
-        key = path.relative_to(PROJECT_ROOT).as_posix() if path.is_relative_to(PROJECT_ROOT) else str(path)
+        try:
+            key = path.relative_to(PROJECT_ROOT).as_posix()
+        except ValueError:
+            key = str(path)
         if key in hashes:
             continue
         hashes[key] = file_hash(path)
