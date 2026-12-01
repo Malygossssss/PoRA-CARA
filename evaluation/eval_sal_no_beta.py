@@ -31,9 +31,17 @@ class SaliencyMeterWithNoBeta(object):
     @torch.no_grad()
     def update(self, pred, gt):
         # Predictions and ground-truth
+        pred = pred.float() / 255.
+        if pred.ndim == 2:
+            pred = pred.unsqueeze(0)
+        if gt.ndim == 4 and gt.shape[1] == 1:
+            gt = gt.squeeze(1)
+        elif gt.ndim == 2:
+            gt = gt.unsqueeze(0)
+        if pred.ndim != 3 or pred.shape != gt.shape:
+            raise ValueError(f"Saliency expects aligned [B,H,W] predictions and labels, got {pred.shape} and {gt.shape}")
         b = pred.size(0)
-        pred = pred.float().squeeze() / 255.
-        gt = gt.squeeze().cpu().numpy()
+        gt = gt.cpu().numpy()
 
         # Allocate memory for batch results
         jaccards = np.zeros((b, len(self.mask_thres)))
@@ -44,9 +52,10 @@ class SaliencyMeterWithNoBeta(object):
             # gt_eval = (gt > thres).cpu().numpy() # Removed this from ASTMT code. GT is already binarized.
             mask_eval = (pred > thres).cpu().numpy()
             for i in range(b):
-                jaccards[i, j] = evaluation.jaccard(gt[i], mask_eval[i])
+                void = gt[i] == 255
+                jaccards[i, j] = evaluation.jaccard(gt[i], mask_eval[i], void)
                 prec[i, j], rec[i, j] = evaluation.precision_recall(
-                    gt[i], mask_eval[i])
+                    gt[i], mask_eval[i], void)
 
         self.all_jacards.append(jaccards)
         self.prec.append(prec)

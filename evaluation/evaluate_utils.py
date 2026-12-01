@@ -17,7 +17,10 @@ def get_output(output, task):
     elif task in {'semseg', 'human_parts'}:
         _, output = torch.max(output, dim=3)
 
-    elif task in {'edge', 'sal'}:
+    elif task == 'sal':
+        output = (255 * 1 / (1 + torch.exp(-output))).squeeze(-1)
+
+    elif task == 'edge':
         output = torch.squeeze(255 * 1 / (1 + torch.exp(-output)))
 
     elif task in {'depth'}:

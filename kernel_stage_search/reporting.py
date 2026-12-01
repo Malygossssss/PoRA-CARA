@@ -69,25 +69,30 @@ def summarize_records(records, groups):
             "unique_training_runs": len(indexed)}
 
 
+def load_formal_endpoint(path):
+    import torch
+
+    record = read_json(path)
+    if (record.get("record_hash") != content_hash({k: v for k, v in record.items() if k != "record_hash"})
+            or file_hash(record["checkpoint"]) != record["checkpoint_hash"]):
+        raise ValueError("Endpoint record/checkpoint hash mismatch")
+    checkpoint = torch.load(record["checkpoint"], map_location="cpu", weights_only=False)
+    checkpoint_identity = plain(checkpoint.get("stage_ablation"))
+    if (checkpoint.get("epoch") != 299 or checkpoint.get("kernel_search_preparation") is not None
+            or checkpoint_identity is None or checkpoint_identity != record.get("training_identity")
+            or "".join(checkpoint_identity["modes"]) != record["modes"]
+            or checkpoint_identity["protocol"]["seed"] != record["seed"]):
+        raise ValueError("Endpoint checkpoint epoch/preparation/training identity mismatch")
+    return record
+
+
 def summarize_files(formal_manifest_path, result_paths, output_path):
     manifest = read_json(formal_manifest_path)
     if manifest.get("manifest_hash") != content_hash({k: v for k, v in manifest.items() if k != "manifest_hash"}):
         raise ValueError("Formal manifest hash mismatch")
     records, training_costs = [], {}
     for path in result_paths:
-        record = read_json(path)
-        if (record.get("record_hash") != content_hash({k: v for k, v in record.items() if k != "record_hash"})
-                or file_hash(record["checkpoint"]) != record["checkpoint_hash"]):
-            raise ValueError("Endpoint record/checkpoint hash mismatch")
-        import torch
-        checkpoint = torch.load(record["checkpoint"], map_location="cpu", weights_only=False)
-        checkpoint_identity = plain(checkpoint.get("stage_ablation"))
-        if (checkpoint.get("epoch") != 299 or checkpoint.get("kernel_search_preparation") is not None
-                or checkpoint_identity != record.get("training_identity")
-                or "".join(checkpoint_identity["modes"]) != record["modes"]
-                or checkpoint_identity["protocol"]["seed"] != record["seed"]):
-            raise ValueError("Endpoint checkpoint epoch/preparation/training identity mismatch")
-        del checkpoint
+        record = load_formal_endpoint(path)
         expected = next((run for run in manifest["runs"] if run["modes"] == record["modes"] and run["seed"] == record["seed"]), None)
         if expected is None or file_hash(expected["config"]) != expected["config_hash"]:
             raise ValueError("Result is not one of the locked formal configurations")

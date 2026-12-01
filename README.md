@@ -153,6 +153,8 @@ Standard Swin baselines are kept under `configs/swin/`.
 
 ## Utilities
 
+For the frozen C0 cue-conflict experiment on PASCAL-MT, see the [cue-conflict stage search guide](README_CUE_CONFLICT.md).
+
 AG-MTLoRA Stage-1 specific workflow, search configuration, replay-search usage, and the new stage-wise partition mode are documented in `README_AG_MTLORA_STAGE1.md`.
 
 The recommended end-to-end UniPoRA-CARA workflow uses the inherited `_2lr.yaml`

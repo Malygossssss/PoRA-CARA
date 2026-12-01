@@ -1,0 +1,21 @@
+baseline: configs/stage_ablation/swin_t/resolved_baseline.yaml
+source_split: output/unipora_cara_tiny_448_r64_prom50_global_group_proxy_2lr/default/ag_mtlora_stage1_prepare/run_20260907_031808/meta_split.json
+
+matching:
+  seed: 0
+  stable_degrees: 10
+  changed_degrees: 30
+  gaps: [8, 16, 32]
+  directions: [horizontal, vertical]
+  contrast_quantiles: [0.25, 0.5, 0.75, 0.8125, 0.875, 0.9375]
+  contrast_samples_per_image_gap: 2048
+  comparisons_per_cell: 128
+  min_images_per_cell: 16
+  max_comparisons_per_image_cell: 8
+  min_interior_texture_fraction: 0.5
+
+scoring:
+  device: cuda
+  batch_size: 4
+  bootstrap_replicates: 1000
+  bootstrap_confidence: 0.95

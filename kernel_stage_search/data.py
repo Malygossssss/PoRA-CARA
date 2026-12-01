@@ -32,14 +32,16 @@ def validate_split(source, official_train, official_val):
             "official_train_ids": official_train, "official_val_ids": official_val}
 
 
-def load_source_split(config):
+def load_source_split(config, source_split=None):
     if config.DATA.DBNAME != "PASCALContext":
         raise ValueError("Only the fixed PASCALContext protocol is supported")
     directory = Path(config.DATA.DATA_PATH) / "ImageSets" / "Context"
     # Read validation IDs only. Never construct an official-val dataset.
     def read_ids(name):
         return [line.strip() for line in (directory / (name + ".txt")).read_text(encoding="utf-8").splitlines() if line.strip()]
-    return validate_split(read_json(config.MODEL.KERNEL_SEARCH.SOURCE_META_SPLIT), read_ids("train"), read_ids("val"))
+    if source_split is None:
+        source_split = config.MODEL.KERNEL_SEARCH.SOURCE_META_SPLIT
+    return validate_split(read_json(source_split), read_ids("train"), read_ids("val"))
 
 
 def index_by_id(dataset):
@@ -55,11 +57,11 @@ def subset_by_id(dataset, ids):
     return Subset(dataset, [indices[name] for name in ids])
 
 
-def build_train_view(config, training=False):
+def build_train_view(config, training=False, source_split=None):
     from data.mtl_ds import get_transformations, get_mtl_dataset
     transforms = get_transformations(config.DATA.DBNAME, config.TASKS_CONFIG)
     dataset = get_mtl_dataset(config.DATA.DBNAME, config, transforms[0 if training else 1], split="train")
-    if set(index_by_id(dataset)) != set(load_source_split(config)["official_train_ids"]):
+    if set(index_by_id(dataset)) != set(load_source_split(config, source_split)["official_train_ids"]):
         raise ValueError("Dataset must expose every official-train ID without filtering")
     return dataset
 
