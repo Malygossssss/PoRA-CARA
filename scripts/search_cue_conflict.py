@@ -20,6 +20,8 @@ def main(argv=None):
     preflight = commands.add_parser("preflight", help="Check inputs and lock the pair plan before any model forward")
     preflight.add_argument("--cfg", type=Path, required=True)
     preflight.add_argument("--output", type=Path, required=True)
+    preflight.add_argument("--reference", type=Path, help="Ready seed-0 protocol directory for fixed contrast bins")
+    preflight.add_argument("--pair-seed", type=int, help="Resample meta-val with this seed (requires --reference)")
     score = commands.add_parser("score", help="Score the locked candidates and resume from complete records")
     score.add_argument("--protocol", type=Path, required=True)
     score.add_argument("--candidates", choices=runner.CANDIDATES, default="all")

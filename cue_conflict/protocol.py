@@ -14,7 +14,7 @@ from compute_delta_m import PAPER_ST_DEFAULTS, TASK_SPECS
 from kernel_stage_search.cli import load_config, numeric_runtime
 from kernel_stage_search.data import load_source_split
 from kernel_stage_search.protocol import (PROJECT_ROOT, TASKS, code_provenance, content_hash,
-                                          file_hash, read_json, resolved_identity, resolve_path, write_json)
+                                          file_hash, read_json, read_manifest, resolved_identity, resolve_path, write_json)
 from stage_ablation import resolve_stage_modes
 
 
@@ -189,6 +189,42 @@ def resolve_inputs(path, *, check_dataset_files=False, scoring_runtime=True):
     }
     paths = {"settings": str(path), "baseline": str(baseline), "c0": str(c0), "source_split": str(source_split)}
     return config, split, semantic, paths
+
+
+def load_pair_reference(root, current):
+    """Verify the archived seed-0 inputs before reusing its bins and meta-train coverage."""
+    manifest = read_manifest(root / "protocol.json", KIND)
+    reference = manifest["semantic"]
+    coverage = read_json(root / "coverage.json")
+    if content_hash(coverage) != reference["coverage_hash"] or coverage["status"] != "ready":
+        raise ValueError("Reference coverage must be ready and match its locked hash")
+
+    matching = reference["settings"]["matching"]
+    if "resampling" in reference or matching["seed"] != 0:
+        raise ValueError("Reference must be an original preflight with matching seed 0")
+    # Allow relocation of configuration files and a different runtime/device. The resolved
+    # settings, model identity, split, and source bytes remain binding.
+    excluded = {"input_hashes", "numeric_runtime", "settings"}
+    drift = [key for key, value in current.items() if key not in excluded and reference.get(key) != value]
+    drift.extend(f"input_hashes.{key}" for key, value in current["input_hashes"].items()
+                 if key not in {"baseline", "settings"} and reference["input_hashes"].get(key) != value)
+    if current["settings"]["matching"] != matching:
+        drift.append("settings.matching")
+    if any(reference["settings"]["scoring"].get(key) != value for key, value in current["settings"]["scoring"].items()
+           if key != "device"):
+        drift.append("settings.scoring")
+    if drift:
+        raise ValueError(f"Reference inputs differ: {', '.join(drift)}")
+
+    bins = reference["contrast_bins"]
+    train_report = coverage["reports"]["meta_train"]
+    if (coverage["settings"] != matching or coverage["split_counts"] != reference["split_counts"]
+            or coverage["fit_view"] != reference["views"]["fit"]
+            or train_report["images_scanned"] != reference["split_counts"]["meta_train_ids"]
+            or not train_report["quota_complete"] or train_report["rgb_contrast_auc"]["separated_arms"]
+            or train_report["contrast_bins"] != bins or set(bins) != set(map(str, matching["gaps"]))):
+        raise ValueError("Reference meta-train coverage or contrast bins differ from the locked inputs")
+    return manifest, train_report
 
 
 def write_locked(path, value):

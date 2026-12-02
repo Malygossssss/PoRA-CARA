@@ -9,6 +9,7 @@ import statistics
 import tempfile
 
 from filelock import FileLock
+import torch
 
 from kernel_stage_search.cli import load_config
 from kernel_stage_search.data import build_train_view, dataset_content_hash
@@ -21,7 +22,7 @@ from stage_ablation import stage_ablation_metadata
 
 from .features import load_c0_model
 from .pairs import CELLS, build_matched_plan, fit_contrast_bins
-from .protocol import ALL_MODES, KIND, PILOT_MODES, implementation_provenance, resolve_inputs, write_locked
+from .protocol import ALL_MODES, KIND, PILOT_MODES, implementation_provenance, load_pair_reference, resolve_inputs, write_locked
 from .scoring import (ARMS, ComparisonIndex, check_stage_roundtrip, contrast_diagnostic,
                       delta_metrics, evaluate_candidate, frozen_state_digest)
 
@@ -42,32 +43,74 @@ def _read_signed(path, key="record_hash"):
     return record
 
 
-def preflight(cfg, output):
+def preflight(cfg, output, *, reference=None, pair_seed=None):
+    if (reference is None) != (pair_seed is None):
+        raise ValueError("Pass --reference and --pair-seed together to resample meta-val")
+    root = Path(output).resolve()
+    if reference is not None:
+        reference = Path(reference).resolve()
+        if type(pair_seed) is not int or pair_seed < 0:
+            raise ValueError("Pair seed must be a nonnegative integer")
+        if root == reference or reference in root.parents:
+            raise ValueError("Use a separate output directory outside the reference protocol")
+
     config, split, semantic, paths = resolve_inputs(cfg, check_dataset_files=True)
     dataset = build_train_view(config, source_split=paths["source_split"])
     settings = semantic["settings"]
     matching, scoring = settings["matching"], settings["scoring"]
-    train_ids, score_ids = split["meta_train_ids"], split["meta_val_ids"]
-    bins = fit_contrast_bins(dataset, train_ids, matching)
-    train_plan, train_coverage = build_matched_plan(dataset, train_ids, semantic["partners"], matching, bins)
-    plan, score_coverage = build_matched_plan(dataset, score_ids, semantic["partners"], matching, bins)
+    bootstrap_seed = matching["seed"]
+    score_matching = matching
+    sampling = data_hash = None
+    if reference is None:
+        train_ids = split["meta_train_ids"]
+        bins = fit_contrast_bins(dataset, train_ids, matching)
+        train_plan, train_coverage = build_matched_plan(dataset, train_ids, semantic["partners"], matching, bins)
+        train_coverage["rgb_contrast_auc"] = contrast_diagnostic(train_plan, scoring, bootstrap_seed,
+                                                                quota_complete=train_coverage["quota_complete"])
+    else:
+        archived, train_coverage = load_pair_reference(reference, semantic)
+        reference_inputs = archived["semantic"]
+        data_hash = dataset_content_hash(dataset)
+        if data_hash != reference_inputs["data_hash"]:
+            raise ValueError("Reference inputs differ: data_hash")
+        bins = reference_inputs["contrast_bins"]
+        sampling = {
+            "reference_protocol_id": archived["protocol_id"],
+            "reference_coverage_hash": reference_inputs["coverage_hash"],
+            "reference_pair_plan_hash": reference_inputs["pair_plan_hash"],
+            "contrast_bins_hash": content_hash(bins),
+            "meta_train_report_hash": content_hash(train_coverage),
+            "pair_seed": pair_seed,
+            "bootstrap_seed": bootstrap_seed,
+            "model_seed": 0,
+        }
+        score_matching = {**matching, "seed": pair_seed}
+
+    plan, score_coverage = build_matched_plan(dataset, split["meta_val_ids"], semantic["partners"], score_matching, bins)
+    score_coverage["rgb_contrast_auc"] = contrast_diagnostic(plan, scoring, bootstrap_seed,
+                                                            quota_complete=score_coverage["quota_complete"])
     reports = {"meta_train": train_coverage, "meta_val": score_coverage}
-    for view, pairs in (("meta_train", train_plan), ("meta_val", plan)):
-        report = reports[view]
-        report["rgb_contrast_auc"] = contrast_diagnostic(pairs, scoring, matching["seed"], quota_complete=report["quota_complete"])
     ready = all(report["quota_complete"] and not report["rgb_contrast_auc"]["separated_arms"]
                 for report in reports.values())
     coverage = {"status": "ready" if ready else "coverage_only", "settings": matching, "reports": reports,
                 "split_counts": semantic["split_counts"], "fit_view": semantic["views"]["fit"],
                 "rgb_gate": "Global matched RGB AUC image-bootstrap interval must include 0.5 in both arms and views."}
-    root = Path(output).resolve()
+    provenance = implementation_provenance() if ready or sampling is not None else None
+    pair_plan_hash = content_hash(plan) if ready or sampling is not None else None
+    if sampling is not None:
+        coverage.update(resampling=sampling, pair_plan_hash=pair_plan_hash, image_ids=plan["image_ids"],
+                        data_hash=data_hash, implementation_hash=provenance["implementation_hash"],
+                        numeric_runtime=semantic["numeric_runtime"])
+        semantic["resampling"] = sampling
+
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / ".preflight.lock", timeout=0):
         write_locked(root / "coverage.json", coverage)
         if not ready:
             return coverage
-        provenance = implementation_provenance()
-        semantic.update({"data_hash": dataset_content_hash(dataset), "pair_plan_hash": content_hash(plan),
+        if data_hash is None:
+            data_hash = dataset_content_hash(dataset)
+        semantic.update({"data_hash": data_hash, "pair_plan_hash": pair_plan_hash,
                         "coverage_hash": content_hash(coverage), "contrast_bins": bins,
                         "implementation_hash": provenance["implementation_hash"],
                         "independent_images": len(plan["image_ids"])})
@@ -94,6 +137,11 @@ def _open_protocol(root):
             or coverage["status"] != "ready" or manifest_semantic["candidate_order"] != list(ALL_MODES)
             or len(plan["image_ids"]) != manifest_semantic["independent_images"]):
         raise ValueError("Scoring plan, coverage or candidate order drift")
+    sampling = manifest_semantic.get("resampling")
+    if sampling is not None and (sampling != coverage.get("resampling") or coverage.get("image_ids") != plan["image_ids"]
+            or sampling["contrast_bins_hash"] != content_hash(manifest_semantic["contrast_bins"])
+            or sampling["meta_train_report_hash"] != content_hash(coverage["reports"]["meta_train"])):
+        raise ValueError("Resampling reference or coverage drift")
     return manifest, plan
 
 
@@ -237,11 +285,19 @@ def _score_locked(root, manifest, plan, candidate_set, config, dataset):
     else:
         saved = None
     if saved is None or None in records.values():
+        sampling = semantic.get("resampling")
+        bootstrap_seed = semantic["settings"]["matching"]["seed"] if sampling is None else sampling["bootstrap_seed"]
         layout = ComparisonIndex.from_plan(plan, settings["bootstrap_replicates"], settings["bootstrap_confidence"],
-                                           semantic["settings"]["matching"]["seed"])
+                                           bootstrap_seed)
         device, batch_size = settings["device"], settings["batch_size"]
         with scoring_numerics():
-            model = load_c0_model(config, device)
+            if sampling is None:
+                model = load_c0_model(config, device)
+            else:
+                # The model is initialized and loaded on CPU before moving to the scoring device.
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(sampling["model_seed"])
+                    model = load_c0_model(config, device)
             state = frozen_state_digest(model)
             if any(record["c0_state_digest"] != state for record in records.values() if record is not None):
                 raise ValueError("Cached candidates use a different loaded C0 state")

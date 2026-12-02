@@ -10,7 +10,7 @@ from cue_conflict import runner
 from cue_conflict.protocol import ALL_MODES, DELTA_BASELINE, KIND, PILOT_MODES, _baseline_hashes
 from cue_conflict.scoring import ComparisonIndex, evaluate_candidate
 from kernel_stage_search.cli import load_config
-from kernel_stage_search.protocol import content_hash, file_hash, make_manifest, resolved_identity, write_json
+from kernel_stage_search.protocol import content_hash, file_hash, make_manifest, read_json, resolved_identity, write_json
 from kernel_stage_search.reporting import write_formal_endpoint
 from stage_ablation import stage_ablation_metadata
 from utils import scale_learning_rates
@@ -117,6 +117,146 @@ class RunnerTests(unittest.TestCase):
         write_json(self.root / "pair_plan.json", plan)
         with self.assertRaisesRegex(ValueError, "plan.*drift"):
             runner._open_protocol(self.root)
+
+    def prepare_reference(self):
+        dataset = ToyDataset(("a", "b", "c", "d", "e", "f"))
+        split = {"meta_train_ids": ["a", "b", "c"], "meta_val_ids": ["d", "e", "f"]}
+        semantic = {**self.semantic, "partners": PARTNERS, "candidate_order": list(ALL_MODES),
+                    "split_id": content_hash(split), "input_hashes": {"grouping": "fixed", "settings": "original"},
+                    "numeric_runtime": {"environment": "reference"}}
+        del semantic["pair_plan_hash"], semantic["independent_images"]
+        for name, kwargs in (
+            ("resolve_inputs", {"side_effect": lambda *args, **kwargs: (self.config, split, dict(semantic),
+                                                                       {"source_split": "fixture"})}),
+            ("build_train_view", {"return_value": dataset}),
+            ("dataset_content_hash", {"return_value": "data hash"}),
+            ("implementation_provenance", {"return_value": {"implementation_hash": "code hash"}}),
+        ):
+            patcher = patch.object(runner, name, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        reference = self.root / "reference"
+        runner.preflight(self.root / "settings.yaml", reference)
+        return reference, split, semantic
+
+    def test_reference_resampling_only_changes_meta_val_pairs(self):
+        reference, split, semantic = self.prepare_reference()
+        original, original_plan = runner._open_protocol(reference)
+        old_coverage = (reference / "coverage.json").read_bytes()
+        semantic["numeric_runtime"] = {"environment": "current"}
+        semantic["input_hashes"] = {**semantic["input_hashes"], "settings": "relocated"}
+        settings_path = self.root / "settings.yaml"
+        results = []
+        with patch.object(runner, "fit_contrast_bins", side_effect=AssertionError("must reuse reference bins")), \
+                patch.object(runner, "build_matched_plan", wraps=runner.build_matched_plan) as paired, \
+                patch.object(runner, "contrast_diagnostic", wraps=runner.contrast_diagnostic) as rgb:
+            for seed in (0, 1, 1):
+                output = self.root / f"seed{seed}"
+                manifest = runner.preflight(settings_path, output, reference=reference, pair_seed=seed)
+                locked, plan = runner._open_protocol(output)
+                self.assertEqual(locked, manifest)
+                results.append((manifest, plan))
+            self.assertEqual([call.args[1] for call in paired.call_args_list], [split["meta_val_ids"]] * 3)
+            self.assertEqual([call.args[3]["seed"] for call in paired.call_args_list], [0, 1, 1])
+            self.assertEqual([call.args[2] for call in rgb.call_args_list], [0, 0, 0])
+
+        self.assertEqual(results[0][1], original_plan)
+        self.assertNotEqual(results[1][1], original_plan)
+        self.assertEqual(results[1], results[2])
+        for seed, (manifest, plan) in enumerate(results[:2]):
+            locked = manifest["semantic"]
+            self.assertEqual(locked["settings"]["matching"]["seed"], 0)
+            self.assertEqual(locked["contrast_bins"], original["semantic"]["contrast_bins"])
+            self.assertEqual(locked["pair_plan_hash"], content_hash(plan))
+            self.assertEqual(locked["resampling"]["reference_protocol_id"], original["protocol_id"])
+            self.assertEqual(locked["resampling"]["contrast_bins_hash"], content_hash(locked["contrast_bins"]))
+            self.assertEqual(locked["resampling"]["pair_seed"], seed)
+            self.assertEqual(locked["resampling"]["bootstrap_seed"], 0)
+            coverage = read_json(self.root / f"seed{seed}" / "coverage.json")
+            self.assertEqual(coverage["reports"]["meta_train"], read_json(reference / "coverage.json")["reports"]["meta_train"])
+            self.assertEqual(coverage["image_ids"], plan["image_ids"])
+        self.assertEqual((reference / "coverage.json").read_bytes(), old_coverage)
+
+    def test_reference_rejects_tampered_coverage_and_input_drift(self):
+        reference, _, semantic = self.prepare_reference()
+        settings_path = self.root / "settings.yaml"
+        output = self.root / "seed1"
+        with self.assertRaisesRegex(ValueError, "reference.*pair.seed"):
+            runner.preflight(settings_path, output, reference=reference)
+        with self.assertRaisesRegex(ValueError, "separate.*reference"):
+            runner.preflight(settings_path, reference, reference=reference, pair_seed=1)
+        changed_settings = {**semantic["settings"], "matching": {**semantic["settings"]["matching"], "seed": 2}}
+        changed_inputs = {"c0_hash": "changed", "split_id": "changed", "input_hashes": {"grouping": "changed"},
+                          "settings": changed_settings}
+        for field, value in changed_inputs.items():
+            with self.subTest(field=field), patch.dict(semantic, {field: value}):
+                with self.assertRaisesRegex(ValueError, f"Reference inputs differ.*{field}"):
+                    runner.preflight(settings_path, output, reference=reference, pair_seed=1)
+        with patch.object(runner, "dataset_content_hash", return_value="different bytes"), \
+                self.assertRaisesRegex(ValueError, "Reference inputs differ.*data_hash"):
+            runner.preflight(settings_path, output, reference=reference, pair_seed=1)
+        coverage_path = reference / "coverage.json"
+        coverage = read_json(coverage_path)
+        coverage["reports"]["meta_train"]["images_scanned"] += 1
+        write_json(coverage_path, coverage)
+        with self.assertRaisesRegex(ValueError, "Reference coverage.*hash"):
+            runner.preflight(settings_path, output, reference=reference, pair_seed=1)
+        self.assertFalse(output.exists())
+
+    def test_reference_resampling_keeps_rgb_failures_and_resumes_preflight(self):
+        reference, _, _ = self.prepare_reference()
+        settings_path = self.root / "settings.yaml"
+        failed = self.root / "seed1"
+        with patch.object(runner, "contrast_diagnostic", return_value={"separated_arms": ["random"]}):
+            coverage = runner.preflight(settings_path, failed, reference=reference, pair_seed=1)
+        self.assertEqual(coverage["status"], "coverage_only")
+        self.assertEqual(coverage["resampling"]["pair_seed"], 1)
+        self.assertEqual(read_json(failed / "coverage.json"), coverage)
+        with self.assertRaisesRegex(ValueError, "did not lock"):
+            runner._open_protocol(failed)
+
+        output = self.root / "seed2"
+        write_locked = runner.write_locked
+
+        def interrupted(path, value):
+            if path.name == "pair_plan.json":
+                raise KeyboardInterrupt
+            write_locked(path, value)
+
+        with patch.object(runner, "write_locked", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            runner.preflight(settings_path, output, reference=reference, pair_seed=2)
+        self.assertTrue((output / "coverage.json").is_file())
+        self.assertFalse((output / "protocol.json").exists())
+        manifest = runner.preflight(settings_path, output, reference=reference, pair_seed=2)
+        self.assertEqual(runner._open_protocol(output)[0], manifest)
+
+    def test_resampled_scoring_keeps_model_initialization_fixed_across_seeds(self):
+        reference, _, _ = self.prepare_reference()
+        settings_path = self.root / "settings.yaml"
+        digests = []
+
+        def initialize(*args):
+            model = ToyModel().eval()
+            model.runtime_state.copy_(torch.rand(()))
+            return model
+
+        with torch.random.fork_rng(devices=[]), patch.object(runner, "load_c0_model", side_effect=initialize):
+            for seed in (0, 1):
+                output = self.root / f"seed{seed}"
+                runner.preflight(settings_path, output, reference=reference, pair_seed=seed)
+                manifest, plan = runner._open_protocol(output)
+                run = output / "run"
+                run.mkdir()
+                torch.default_generator.manual_seed(seed + 10)
+                rng = torch.random.get_rng_state()
+                with patch.object(ComparisonIndex, "from_plan", wraps=ComparisonIndex.from_plan) as layout:
+                    runner._score_locked(run, manifest, plan, "single-stage", self.config, runner.build_train_view())
+                self.assertEqual([call.args[3] for call in layout.call_args_list], [0])
+                self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+                saved = read_json(run / "stage_roundtrip.json")
+                self.assertTrue(saved["results"]["repeated_bbbb_identical"])
+                digests.append(saved["c0_state_digest"])
+        self.assertEqual(*digests)
 
     def test_full_ties_export_one_run_per_seed_and_summarize_shared_winners(self):
         run, formal = self.root / "run", self.root / "formal"
