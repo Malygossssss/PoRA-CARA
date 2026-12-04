@@ -151,7 +151,7 @@ def _numeric_runtime(device):
             "cudnn_deterministic": True, "float32_matmul_precision": "highest"}
 
 
-def resolve_inputs(path, *, check_dataset_files=False, scoring_runtime=True):
+def resolve_inputs(path, *, check_dataset_files=False, scoring_runtime=True, dataset_root=None):
     path = Path(path).resolve()
     settings = _settings(path)
     baseline, source_split = (Path(resolve_path(settings[key])) for key in ("baseline", "source_split"))
@@ -160,7 +160,7 @@ def resolve_inputs(path, *, check_dataset_files=False, scoring_runtime=True):
     partners, ranks = _validated_groups(config)
     c0 = Path(resolve_path(config.MODEL.INIT_CHECKPOINT))
     grouping = Path(config.MODEL.AGMTLORA.GROUPING_JSON)
-    data = Path(resolve_path(config.DATA.DATA_PATH))
+    data = Path(dataset_root).resolve() if dataset_root else Path(resolve_path(config.DATA.DATA_PATH))
     official = [data / "ImageSets" / "Context" / f"{name}.txt" for name in ("train", "val")]
     _require_files([c0, grouping, *official])
     c0_hash = file_hash(c0)
@@ -188,6 +188,8 @@ def resolve_inputs(path, *, check_dataset_files=False, scoring_runtime=True):
         "delta_baseline_source": "compute_delta_m.PAPER_ST_DEFAULTS",
     }
     paths = {"settings": str(path), "baseline": str(baseline), "c0": str(c0), "source_split": str(source_split)}
+    if dataset_root is not None:
+        paths["dataset_root"] = str(data)
     return config, split, semantic, paths
 
 

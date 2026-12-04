@@ -10,7 +10,7 @@ UNITS = {"semseg_miou": "fraction", "human_miou": "fraction", "saliency_miou": "
 METRICS = tuple(UNITS)
 
 
-def write_formal_endpoint(config, epoch, checkpoint_path, validation):
+def write_formal_endpoint(config, epoch, checkpoint_path, validation, *, filename="formal_endpoint_299.json", binding=None):
     import torch
     from stage_ablation import stage_ablation_metadata
     if epoch != 299 or config.TRAIN.EPOCHS != 300:
@@ -30,8 +30,10 @@ def write_formal_endpoint(config, epoch, checkpoint_path, validation):
               "checkpoint_hash": file_hash(checkpoint_path), "metrics": metrics, "units": UNITS,
               "training_identity": identity,
               "optional_saliency": {k: float(validation["sal"][k]) for k in ("maxF", "Beta maxF") if k in validation["sal"]}}
+    if binding is not None:
+        record.update(binding)
     record["record_hash"] = content_hash(record)
-    write_json(Path(config.OUTPUT)/"formal_endpoint_299.json", record)
+    write_json(Path(config.OUTPUT) / filename, record)
     return record
 
 

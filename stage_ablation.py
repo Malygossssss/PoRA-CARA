@@ -128,13 +128,18 @@ def stage_ablation_metadata(config):
         "amp": config.AMP_ENABLE, "deterministic": config.DETERMINISTIC,
         "eval_freq": config.EVAL_FREQ, "dataset": config.DATA.DBNAME,
     }
-    return {"version": 1, "modes": modes, "grouping_id": identity,
+    metadata = {"version": 1, "modes": modes, "grouping_id": identity,
             "grouping": grouping, "tasks": list(config.TASKS),
             "prompt_tokens": int(config.MODEL.PROMPT.NUM_TOKENS),
             "depths": list(config.MODEL.SWIN.DEPTHS),
             "initialization": getattr(config.MODEL, "INIT_CHECKPOINT_SHA256", "")
                               or getattr(config.MODEL, "INIT_CHECKPOINT", ""),
             "protocol": protocol}
+    formal = getattr(config, "CUE_CONFLICT", None)
+    if formal is not None and formal.FORMAL_MANIFEST:
+        from kernel_stage_search.protocol import file_hash
+        metadata["cue_conflict"] = {"split_hash": formal.SPLIT_HASH, "config_hash": file_hash(formal.RUN_CONFIG)}
+    return metadata
 
 
 def optimizer_parameter_names(model, optimizer):

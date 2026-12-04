@@ -190,7 +190,7 @@ def frozen_state_digest(model):
     return content_hash([state_digest(model), extra.hexdigest()])
 
 
-def evaluate_candidate(model, config, dataset, plan, layout, modes, device, batch_size, reference):
+def evaluate_candidate(model, config, dataset, plan, layout, modes, device, batch_size, reference, *, progress=None):
     indices = index_by_id(dataset)
     image_ids = plan["image_ids"]
     grouped = defaultdict(list)
@@ -210,11 +210,15 @@ def evaluate_candidate(model, config, dataset, plan, layout, modes, device, batc
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 started = time.perf_counter()
-                outputs = model(images)
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                forward_seconds += time.perf_counter() - started
                 forward_calls += 1
+                try:
+                    outputs = model(images)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                finally:
+                    forward_seconds += time.perf_counter() - started
+                    if progress is not None:
+                        progress.update(forward_calls=forward_calls, forward_seconds=forward_seconds)
                 for task in TASKS:
                     _append_tensor(digest, outputs[task])
                     for i, name in enumerate(names):

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from kernel_stage_search.protocol import TASKS
 
 
-def load_c0_model(config, device):
+def load_c0_model(config, device, *, freeze=True):
     from models import build_model, build_mtl_model
     from stage_ablation import configure_stage_ablation
     from utils import load_checkpoint
@@ -22,7 +22,9 @@ def load_c0_model(config, device):
     configure_stage_ablation(model, candidate)
     load_checkpoint(candidate, model, None, None, None, logging.getLogger(__name__), quiet=True,
                     initialization_path=candidate.MODEL.INIT_CHECKPOINT)
-    return model.requires_grad_(False).to(device=device, dtype=torch.float32).eval()
+    if freeze:
+        model.requires_grad_(False)
+    return model.to(device=device, dtype=torch.float32).eval()
 
 
 @contextmanager

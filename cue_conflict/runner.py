@@ -7,20 +7,23 @@ import os
 from pathlib import Path
 import statistics
 import tempfile
+import time
 
 from filelock import FileLock
 import torch
 
 from kernel_stage_search.cli import load_config
-from kernel_stage_search.data import build_train_view, dataset_content_hash
+from kernel_stage_search.data import build_train_view, dataset_content_hash, index_by_id, valid_labels
 from kernel_stage_search.export import export_mode_seed_configs
 from kernel_stage_search.features import scoring_numerics
+from kernel_stage_search.policy import temporary_stage_modes
 from kernel_stage_search.protocol import (TASKS, content_hash, file_hash, make_manifest, plain,
                                           read_json, read_manifest, resolved_identity, write_json)
 from kernel_stage_search.reporting import load_formal_endpoint, summarize_records
-from stage_ablation import stage_ablation_metadata
+from stage_ablation import disabled_adapter_parameters, prepare_trainable_parameters, stage_ablation_metadata
 
 from .features import load_c0_model
+from .design import load_design, split_payload
 from .pairs import CELLS, build_matched_plan, fit_contrast_bins
 from .protocol import ALL_MODES, KIND, PILOT_MODES, implementation_provenance, load_pair_reference, resolve_inputs, write_locked
 from .scoring import (ARMS, ComparisonIndex, check_stage_roundtrip, contrast_diagnostic,
@@ -43,7 +46,24 @@ def _read_signed(path, key="record_hash"):
     return record
 
 
-def preflight(cfg, output, *, reference=None, pair_seed=None):
+def _label_counts(dataset, split):
+    indices = index_by_id(dataset)
+    counts = {}
+    for subset in ("train", "score", "internal"):
+        totals = {task: {"images": 0, "pixels": 0} for task in TASKS}
+        for image_id in split["ids"][subset]:
+            sample = dataset[indices[image_id]]
+            for task, total in totals.items():
+                _, valid = valid_labels(task, sample[task])
+                pixels = int(valid.sum())
+                total["images"] += int(pixels > 0)
+                total["pixels"] += pixels
+        counts[subset] = totals
+    return counts
+
+
+def preflight(cfg, output, *, reference=None, pair_seed=None, score_ids=None, dataset_root=None):
+    started = time.perf_counter()
     if (reference is None) != (pair_seed is None):
         raise ValueError("Pass --reference and --pair-seed together to resample meta-val")
     root = Path(output).resolve()
@@ -54,7 +74,20 @@ def preflight(cfg, output, *, reference=None, pair_seed=None):
         if root == reference or reference in root.parents:
             raise ValueError("Use a separate output directory outside the reference protocol")
 
-    config, split, semantic, paths = resolve_inputs(cfg, check_dataset_files=True)
+    if score_ids is not None and reference is None:
+        raise ValueError("Registered score IDs require the original reference and registered pair seed")
+    config, split, semantic, paths = resolve_inputs(cfg, check_dataset_files=True, dataset_root=dataset_root)
+    selected_ids = split["meta_val_ids"]
+    design_binding = None
+    if score_ids is not None:
+        score_ids = Path(score_ids).resolve()
+        design, splits, score_manifest = load_design(score_ids.with_name("design.json"))
+        if (score_ids.name != "score_ids.json" or splits != split_payload(split) or pair_seed != design["pair_seed"]
+                or design["c0_hash"] != semantic["c0_hash"]
+                or any(semantic["input_hashes"][key] != digest for key, digest in design["input_hashes"].items())):
+            raise ValueError("Scoring inputs do not match the registered design")
+        selected_ids = score_manifest["ids"]
+        design_binding = {key: design[key] for key in ("design_hash", "split_hash", "score_ids_hash")}
     dataset = build_train_view(config, source_split=paths["source_split"])
     settings = semantic["settings"]
     matching, scoring = settings["matching"], settings["scoring"]
@@ -86,7 +119,9 @@ def preflight(cfg, output, *, reference=None, pair_seed=None):
         }
         score_matching = {**matching, "seed": pair_seed}
 
-    plan, score_coverage = build_matched_plan(dataset, split["meta_val_ids"], semantic["partners"], score_matching, bins)
+    plan, score_coverage = build_matched_plan(dataset, selected_ids, semantic["partners"], score_matching, bins)
+    if not set(plan["image_ids"]).issubset(selected_ids):
+        raise ValueError("Pixel-pair plan includes an image outside the scoring split")
     score_coverage["rgb_contrast_auc"] = contrast_diagnostic(plan, scoring, bootstrap_seed,
                                                             quota_complete=score_coverage["quota_complete"])
     reports = {"meta_train": train_coverage, "meta_val": score_coverage}
@@ -102,10 +137,15 @@ def preflight(cfg, output, *, reference=None, pair_seed=None):
                         data_hash=data_hash, implementation_hash=provenance["implementation_hash"],
                         numeric_runtime=semantic["numeric_runtime"])
         semantic["resampling"] = sampling
+    if design_binding is not None:
+        semantic["design"] = design_binding
+        coverage.update(design=design_binding, valid_labels=_label_counts(dataset, splits))
 
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / ".preflight.lock", timeout=0):
         write_locked(root / "coverage.json", coverage)
+        if design_binding is not None and not (root / "preflight_cost.json").is_file():
+            write_json(root / "preflight_cost.json", {"elapsed_seconds": time.perf_counter() - started, **design_binding})
         if not ready:
             return coverage
         if data_hash is None:
@@ -142,11 +182,15 @@ def _open_protocol(root):
             or sampling["contrast_bins_hash"] != content_hash(manifest_semantic["contrast_bins"])
             or sampling["meta_train_report_hash"] != content_hash(coverage["reports"]["meta_train"])):
         raise ValueError("Resampling reference or coverage drift")
+    if "design" in manifest_semantic and (manifest_semantic["design"] != coverage.get("design")
+            or set(plan["image_ids"]) != {row["image_id"] for row in plan["records"]}):
+        raise ValueError("Registered scoring view or pixel-pair images drifted")
     return manifest, plan
 
 
 def _check_inputs(manifest, scoring_runtime):
-    config, _, current, paths = resolve_inputs(manifest["paths"]["settings"], scoring_runtime=scoring_runtime)
+    config, _, current, paths = resolve_inputs(manifest["paths"]["settings"], scoring_runtime=scoring_runtime,
+                                               dataset_root=manifest["paths"].get("dataset_root"))
     if not scoring_runtime:
         current.pop("numeric_runtime")
     semantic = manifest["semantic"]
@@ -343,6 +387,111 @@ def score(protocol, candidate_set, output):
     with FileLock(root / ".score.lock", timeout=0):
         write_locked(root / "resolved_protocol.json", manifest)
         return _score_locked(root, manifest, plan, candidate_set, config, dataset)
+
+
+class CandidateScorer:
+    """Evaluate one requested mode and share only the validated full-score cache."""
+
+    def __init__(self, output, manifest, plan):
+        self.root, self.manifest, self.plan = Path(output), manifest, plan
+        self.semantic = manifest["semantic"]
+        self.settings = self.semantic["settings"]["scoring"]
+        self.config = _check_inputs(manifest, scoring_runtime=True)
+        write_locked(self.root / "resolved_protocol.json", manifest)
+        self.model = None
+        self.diagnostic_path = self.root / "stage_roundtrip.json"
+        self.diagnostic = _read_signed(self.diagnostic_path) if self.diagnostic_path.exists() else None
+        if self.diagnostic is not None and (self.diagnostic["protocol_id"] != manifest["protocol_id"]
+                or not self.diagnostic["results"]["repeated_bbbb_identical"]):
+            raise ValueError("Cached roundtrip does not match the scoring protocol")
+        self.attempts_path = self.root / "score_attempts.json"
+        self.attempts = read_json(self.attempts_path) if self.attempts_path.exists() else []
+        interrupted = [row for row in self.attempts if row["status"] == "running"]
+        for attempt in interrupted:
+            mode = attempt["mode"]
+            score_path = self.root / "scores" / f"{mode}.json"
+            if score_path.exists():
+                existing = self.cached(mode)
+                if existing["first_request"] != attempt["source"]:
+                    raise ValueError("Interrupted attempt has a different score-cache owner")
+                attempt.update(status="complete", record_hash=existing["record_hash"], **existing["cost"])
+            else:
+                attempt["status"] = "interrupted"
+        if interrupted:
+            write_json(self.attempts_path, self.attempts)
+
+    def _initialize(self):
+        dataset = build_train_view(self.config, source_split=self.manifest["paths"]["source_split"])
+        if dataset_content_hash(dataset) != self.semantic["data_hash"]:
+            raise ValueError("Dataset source bytes changed after preflight")
+        sample = self.semantic["resampling"]
+        layout = ComparisonIndex.from_plan(self.plan, self.settings["bootstrap_replicates"],
+                                           self.settings["bootstrap_confidence"], sample["bootstrap_seed"])
+        device, batch_size = self.settings["device"], self.settings["batch_size"]
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(sample["model_seed"])
+            model = load_c0_model(self.config, device, freeze=False)
+        prepare_trainable_parameters(model, self.config)
+        self.trainable = {id(value): value.numel() for value in model.parameters() if value.requires_grad}
+        model.requires_grad_(False)
+        state = frozen_state_digest(model)
+        if self.diagnostic is None:
+            results = check_stage_roundtrip(model, self.config, dataset, self.plan, device, batch_size)
+            if not results["repeated_bbbb_identical"] or frozen_state_digest(model) != state:
+                raise ValueError("Stage roundtrip changed the frozen model")
+            self.diagnostic = _signed({"protocol_id": self.manifest["protocol_id"], "results": results,
+                                       "c0_state_digest": state})
+            write_json(self.diagnostic_path, self.diagnostic)
+        elif self.diagnostic["c0_state_digest"] != state:
+            raise ValueError("Loaded C0 does not match the cached roundtrip")
+        self.model, self.dataset, self.layout = model, dataset, layout
+
+    def cached(self, mode):
+        record = _candidate(self.root, self.manifest, mode, allow_retry=False)
+        if (self.diagnostic is None or record["c0_state_digest"] != self.diagnostic["c0_state_digest"]
+                or type(record.get("trainable_parameters")) is not int or record["trainable_parameters"] < 1):
+            raise ValueError("Cached score uses a different C0 or lacks a trainable parameter count")
+        return record
+
+    def score(self, mode, source):
+        if mode not in ALL_MODES:
+            raise ValueError(f"Unknown candidate: {mode}")
+        score_path = self.root / "scores" / f"{mode}.json"
+        if score_path.exists():
+            return self.cached(mode), True
+        attempt = {"mode": mode, "source": source, "status": "running"}
+        self.attempts.append(attempt)
+        write_json(self.attempts_path, self.attempts)
+        start = time.perf_counter()
+        try:
+            with scoring_numerics():
+                if self.model is None:
+                    self._initialize()
+                with temporary_stage_modes(self.model, self.config, mode):
+                    disabled = {id(value) for value in disabled_adapter_parameters(self.model)}
+                trainable = sum(size for key, size in self.trainable.items() if key not in disabled)
+                scored = evaluate_candidate(self.model, self.config, self.dataset, self.plan, self.layout, mode,
+                                            self.settings["device"], self.settings["batch_size"],
+                                            self.semantic["delta_baseline"], progress=attempt)
+                state = self.diagnostic["c0_state_digest"]
+                if frozen_state_digest(self.model) != state:
+                    self.model = None
+                    raise ValueError(f"Frozen C0 changed during {mode}")
+            identity = _candidate_identity(self.manifest, mode)
+            record = _signed({"identity": identity, "c0_state_digest": state,
+                              "scores": {method: scored[method] for method in METHODS},
+                              "readout_hash": scored["readout_hash"], "cost": scored["cost"],
+                              "trainable_parameters": trainable, "first_request": source})
+            _check_candidate(record, identity, self.semantic)
+            write_json(score_path, record)
+            attempt.update(status="complete", record_hash=record["record_hash"], **record["cost"])
+            return record, False
+        except BaseException:
+            attempt["status"] = "failed"
+            raise
+        finally:
+            attempt["wall_seconds"] = time.perf_counter() - start
+            write_json(self.attempts_path, self.attempts)
 
 
 def export(run, output):

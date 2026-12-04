@@ -163,9 +163,13 @@ def main(config):
     from kernel_stage_search.protocol import validate_training_entry
     preparing = validate_training_entry(config, dist.get_world_size() if dist.is_initialized() else 1)
     allow_task_validation = not preparing
+    cue_formal = bool(config.CUE_CONFLICT.FORMAL_MANIFEST)
     if preparing:
         from kernel_stage_search.data import build_prepare_train_loader
         dataset_train, dataset_val, data_loader_train, data_loader_val, mixup_fn = build_prepare_train_loader(config)
+    elif cue_formal:
+        from cue_conflict.top2 import build_training_views
+        dataset_train, dataset_val, data_loader_train, data_loader_val, mixup_fn = build_training_views(config)
     else:
         dataset_train, dataset_val, data_loader_train, data_loader_val, mixup_fn = build_loader(config)
     training_end = min(config.TRAIN.EPOCHS, config.MODEL.KERNEL_SEARCH.PREPARE_EPOCHS) if preparing else config.TRAIN.EPOCHS
@@ -409,11 +413,19 @@ def main(config):
 
     # final eval
     if allow_task_validation:
+        endpoint_checkpoint = os.path.join(config.OUTPUT, 'ckpt_epoch_299.pth')
+        if cue_formal and config.TRAIN.START_EPOCH == 300 and config.MODEL.RESUME:
+            epoch = 299
+            endpoint_checkpoint = config.MODEL.RESUME
         endpoint_results = validate(config, data_loader_val, model, epoch)
         if (epoch == 299 and config.TRAIN.EPOCHS == 300 and config.MODEL.STAGE_ABLATION.ENABLED
                 and list(config.TASKS) == ['semseg', 'normals', 'sal', 'human_parts'] and dist.get_rank() == 0):
-            from kernel_stage_search.reporting import write_formal_endpoint
-            write_formal_endpoint(config, epoch, os.path.join(config.OUTPUT, 'ckpt_epoch_299.pth'), endpoint_results)
+            if cue_formal:
+                from cue_conflict.top2 import write_internal_endpoint
+                write_internal_endpoint(config, epoch, endpoint_checkpoint, endpoint_results)
+            else:
+                from kernel_stage_search.reporting import write_formal_endpoint
+                write_formal_endpoint(config, epoch, endpoint_checkpoint, endpoint_results)
     total_time = time.perf_counter() - start_time
     if (config.MODEL.STAGE_ABLATION.ENABLED and dist.get_rank() == 0
             and (preparing or (config.TRAIN.EPOCHS == 300
@@ -1000,6 +1012,10 @@ def throughput(data_loader, model, logger):
 
 if __name__ == '__main__':
     args, config = parse_option()
+
+    if config.CUE_CONFLICT.FORMAL_MANIFEST:
+        from cue_conflict.top2 import training_context
+        training_context(config, args.cfg)
 
     from kernel_stage_search.protocol import validate_training_entry
     validate_training_entry(config, int(os.environ.get('WORLD_SIZE', '1')))

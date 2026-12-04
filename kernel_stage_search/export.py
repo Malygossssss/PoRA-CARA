@@ -36,7 +36,7 @@ def load_completed_search(directory, label_mode):
     return protocol, winner
 
 
-def export_mode_seed_configs(output_dir, baseline_path, baseline, semantic, groups, *, model_prefix):
+def export_mode_seed_configs(output_dir, baseline_path, baseline, semantic, groups, *, model_prefix, formal_split=None):
     """Export one fresh training config for each distinct mode and seed."""
     from .cli import load_config
     if semantic.get("identity") != resolved_identity(baseline):
@@ -61,6 +61,9 @@ def export_mode_seed_configs(output_dir, baseline_path, baseline, semantic, grou
                 "DATA": {"DATA_PATH": str((PROJECT_ROOT/baseline.DATA.DATA_PATH).resolve()),
                          "PASCAL": str((PROJECT_ROOT/baseline.DATA.DATA_PATH).resolve())},
                 "SEED": seed, "OUTPUT": str(root/"training")}
+            if formal_split is not None:
+                config["CUE_CONFLICT"] = {"FORMAL_MANIFEST": str(root / "formal_runs.json"),
+                                          "RUN_CONFIG": str(path), "SPLIT_HASH": formal_split}
             path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
             # Resolve the exported file, including grouping and all inherited ranks.
             parsed = load_config(path)
