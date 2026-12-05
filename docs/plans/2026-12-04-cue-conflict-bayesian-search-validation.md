@@ -112,3 +112,21 @@ python scripts/search_cue_conflict.py summarize-top2 --formal-dir "$v2/formal"
 ```
 
 **交付与完成条件。** 提供 `design.json`、`splits.json`、评分 ID 清单、`coverage.json`、评分协议及像素对哈希。每轮保存各臂逐步提议、μ/σ/UCB、实测分、缓存与成本记录，另交 `search_curves.csv`、`shortlists.json`。训练交付去重后的 `formal_runs.json`、内部与官方 epoch 299 端点和 `selections.json`。最后用 `per_seed.csv`、`summary.json`、`decision.md` 给出两项结果。一项是相同查询次数下两种提议策略找到的前二 AUC 差值，另一项是内部选型后的官方 Δm 差值和 GPU 时。缺哪个阶段的证据，就在该项记录未验证。
+
+## 7. B 轮 RGB 配对修订
+
+原版 B 轮的 500 张评分图预检止于 `coverage_only`。两臂 16 格均满额，随机像素对照的 RGB 排序 AUC 为 0.525879，95% 区间为 [0.504754, 0.546495]。将原结果保留在 `output/cue_conflict/bo_top2_v2/`。
+
+新版登记 `rgb-gap-v1`。两臂的最终正例与干扰必须位于原来的同图、同方向、同间距、同箱内，且实际 RGB 对比度之差的绝对值不超过 `ε_gap`。替代对继续依据目标任务关系和两任务端点的有效性抽样。两端同时替换时以两个替代对的差判断，通过的比较才进入两臂。沿用原 500/500 划分、每格配额、纹理内部占比、搜索预算和通过门槛。
+
+沿用原 28 箱和训练侧每个间距的第一、第三四分位数，按 `ε_gap = α × IQR_gap` 计算阈值。预登记 `α ∈ {0.05, 0.10, 0.20}`，在 3,998 张 meta-train 上按升序重新配对并测 RGB，锁定第一个同时满足原配额和两臂 RGB 门槛的 α。`calibration.json` 与 `calibration/` 保存试验结果、报告和配对哈希。三个 α 都未通过时，交付 `coverage_only`。训练侧锁定后，在原 500 张评分图上按同一阈值做预检。评分侧未通过时，同样交付 `coverage_only`。
+
+在服务器执行新版预检。以下为 Bash 命令。
+
+```bash
+v3=output/cue_conflict/bo_top2_v3
+python scripts/search_cue_conflict.py lock-design --suites B --pairing rgb-gap-v1 --output "$v3" &&
+python scripts/search_cue_conflict.py preflight --cfg configs/cue_conflict/swin_t_pascal_fine_contrast.yaml --reference output/cue_conflict/protocol_fine_contrast --pair-seed 0 --score-ids "$v3/score_ids.json" --output "$v3/protocol"
+```
+
+看到 `preflight completed` 后，用 `search --design "$v3/design.json" --protocol "$v3/protocol" --suite B` 继续。训练和验收沿用第 6 节命令，将产物目录换成 `$v3`。

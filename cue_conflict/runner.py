@@ -22,6 +22,7 @@ from kernel_stage_search.protocol import (TASKS, content_hash, file_hash, make_m
 from kernel_stage_search.reporting import load_formal_endpoint, summarize_records
 from stage_ablation import disabled_adapter_parameters, prepare_trainable_parameters, stage_ablation_metadata
 
+from .calibration import RGB_GATE, calibrate, passes_rgb_gate
 from .features import load_c0_model
 from .design import load_design, split_payload
 from .pairs import CELLS, build_matched_plan, fit_contrast_bins
@@ -78,7 +79,7 @@ def preflight(cfg, output, *, reference=None, pair_seed=None, score_ids=None, da
         raise ValueError("Registered score IDs require the original reference and registered pair seed")
     config, split, semantic, paths = resolve_inputs(cfg, check_dataset_files=True, dataset_root=dataset_root)
     selected_ids = split["meta_val_ids"]
-    design_binding = None
+    design_binding = pairing = None
     if score_ids is not None:
         score_ids = Path(score_ids).resolve()
         design, splits, score_manifest = load_design(score_ids.with_name("design.json"))
@@ -88,12 +89,18 @@ def preflight(cfg, output, *, reference=None, pair_seed=None, score_ids=None, da
             raise ValueError("Scoring inputs do not match the registered design")
         selected_ids = score_manifest["ids"]
         design_binding = {key: design[key] for key in ("design_hash", "split_hash", "score_ids_hash")}
+        pairing = design.get("pairing")
+        previous_coverage = root / "coverage.json"
+        if pairing is not None and previous_coverage.is_file():
+            saved = read_json(previous_coverage)
+            if saved.get("design") != design_binding or saved.get("resampling", {}).get("pairing") != pairing:
+                raise ValueError("Use a new output directory for the registered RGB pairing protocol")
     dataset = build_train_view(config, source_split=paths["source_split"])
     settings = semantic["settings"]
     matching, scoring = settings["matching"], settings["scoring"]
     bootstrap_seed = matching["seed"]
     score_matching = matching
-    sampling = data_hash = None
+    sampling = data_hash = calibration = tolerance_by_gap = provenance = None
     if reference is None:
         train_ids = split["meta_train_ids"]
         bins = fit_contrast_bins(dataset, train_ids, matching)
@@ -118,28 +125,50 @@ def preflight(cfg, output, *, reference=None, pair_seed=None, score_ids=None, da
             "model_seed": 0,
         }
         score_matching = {**matching, "seed": pair_seed}
+        if pairing is not None:
+            provenance = implementation_provenance()
+            calibration_binding = {**design_binding, "reference_protocol_id": archived["protocol_id"],
+                                   "reference_coverage_hash": reference_inputs["coverage_hash"], "data_hash": data_hash,
+                                   "runtime": semantic["numeric_runtime"],
+                                   "implementation_hash": provenance["implementation_hash"]}
+            calibration, train_coverage = calibrate(root, dataset, split["meta_train_ids"], semantic["partners"],
+                                                     matching, scoring, bins, pairing, calibration_binding)
+            tolerance_by_gap = calibration["tolerance_by_gap"]
+            sampling.update(pairing=pairing, calibration_hash=content_hash(calibration),
+                            reference_meta_train_report_hash=sampling["meta_train_report_hash"],
+                            meta_train_report_hash=content_hash(train_coverage))
 
-    plan, score_coverage = build_matched_plan(dataset, selected_ids, semantic["partners"], score_matching, bins)
-    if not set(plan["image_ids"]).issubset(selected_ids):
-        raise ValueError("Pixel-pair plan includes an image outside the scoring split")
-    score_coverage["rgb_contrast_auc"] = contrast_diagnostic(plan, scoring, bootstrap_seed,
-                                                            quota_complete=score_coverage["quota_complete"])
-    reports = {"meta_train": train_coverage, "meta_val": score_coverage}
-    ready = all(report["quota_complete"] and not report["rgb_contrast_auc"]["separated_arms"]
-                for report in reports.values())
+    plan = None
+    reports = {"meta_train": train_coverage}
+    if calibration is None or calibration["selected_alpha"] is not None:
+        options = {"tolerance_by_gap": tolerance_by_gap} if calibration is not None else {}
+        plan, score_coverage = build_matched_plan(dataset, selected_ids, semantic["partners"], score_matching, bins, **options)
+        if not set(plan["image_ids"]).issubset(selected_ids):
+            raise ValueError("Pixel-pair plan includes an image outside the scoring split")
+        score_coverage["rgb_contrast_auc"] = contrast_diagnostic(plan, scoring, bootstrap_seed,
+                                                                quota_complete=score_coverage["quota_complete"])
+        reports["meta_val"] = score_coverage
+    ready = plan is not None and all(passes_rgb_gate(report) for report in reports.values())
     coverage = {"status": "ready" if ready else "coverage_only", "settings": matching, "reports": reports,
                 "split_counts": semantic["split_counts"], "fit_view": semantic["views"]["fit"],
-                "rgb_gate": "Global matched RGB AUC image-bootstrap interval must include 0.5 in both arms and views."}
-    provenance = implementation_provenance() if ready or sampling is not None else None
-    pair_plan_hash = content_hash(plan) if ready or sampling is not None else None
+                "rgb_gate": RGB_GATE}
+    if provenance is None and (ready or sampling is not None):
+        provenance = implementation_provenance()
+    pair_plan_hash = content_hash(plan) if plan is not None and (ready or sampling is not None) else None
     if sampling is not None:
-        coverage.update(resampling=sampling, pair_plan_hash=pair_plan_hash, image_ids=plan["image_ids"],
+        coverage.update(resampling=sampling, pair_plan_hash=pair_plan_hash, image_ids=[] if plan is None else plan["image_ids"],
                         data_hash=data_hash, implementation_hash=provenance["implementation_hash"],
                         numeric_runtime=semantic["numeric_runtime"])
         semantic["resampling"] = sampling
+    if calibration is not None:
+        coverage["rgb_calibration"] = calibration
+        if plan is None:
+            coverage["score_status"] = "not_attempted_training_calibration_failed"
     if design_binding is not None:
         semantic["design"] = design_binding
-        coverage.update(design=design_binding, valid_labels=_label_counts(dataset, splits))
+        coverage["design"] = design_binding
+        if plan is not None:
+            coverage["valid_labels"] = _label_counts(dataset, splits)
 
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / ".preflight.lock", timeout=0):
@@ -182,6 +211,16 @@ def _open_protocol(root):
             or sampling["contrast_bins_hash"] != content_hash(manifest_semantic["contrast_bins"])
             or sampling["meta_train_report_hash"] != content_hash(coverage["reports"]["meta_train"])):
         raise ValueError("Resampling reference or coverage drift")
+    if sampling is not None and "pairing" in sampling:
+        locked = read_json(root / "calibration.json")
+        tolerances = locked["tolerance_by_gap"]
+        if (content_hash(locked) != sampling["calibration_hash"] or locked != coverage.get("rgb_calibration")
+                or locked["selected_alpha"] is None or locked["identity"]["registration"] != sampling["pairing"]
+                or locked["train_report_hash"] != sampling["meta_train_report_hash"]
+                or any(tolerances != row.get("tolerance_by_gap") for row in coverage["reports"].values())
+                or any(abs(row[arm]["positive"]["contrast"] - row[arm]["distractor"]["contrast"]) > tolerances[str(row["gap"])]
+                       for row in plan["records"] for arm in ARMS)):
+            raise ValueError("The locked calibration or scored RGB tolerances differ from preflight")
     if "design" in manifest_semantic and (manifest_semantic["design"] != coverage.get("design")
             or set(plan["image_ids"]) != {row["image_id"] for row in plan["records"]}):
         raise ValueError("Registered scoring view or pixel-pair images drifted")

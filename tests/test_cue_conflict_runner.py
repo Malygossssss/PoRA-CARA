@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 import yaml
 
-from cue_conflict import runner
+from cue_conflict import calibration, runner
 from cue_conflict.protocol import ALL_MODES, DELTA_BASELINE, KIND, PILOT_MODES, _baseline_hashes
 from cue_conflict.scoring import ComparisonIndex, evaluate_candidate
 from kernel_stage_search.cli import load_config
@@ -176,6 +176,66 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(coverage["reports"]["meta_train"], read_json(reference / "coverage.json")["reports"]["meta_train"])
             self.assertEqual(coverage["image_ids"], plan["image_ids"])
         self.assertEqual((reference / "coverage.json").read_bytes(), old_coverage)
+
+    def test_bounded_preflight_calibrates_on_train_before_scanning_scoring_ids(self):
+        reference, split, semantic = self.prepare_reference()
+        old_train = read_json(reference / "coverage.json")["reports"]["meta_train"]
+        output = self.root / "bounded"
+        ids_path = self.root / "score_ids.json"
+        design = {"design_hash": "design", "split_hash": "split", "score_ids_hash": "score-ids", "pair_seed": 0,
+                  "c0_hash": self.c0_hash, "input_hashes": semantic["input_hashes"], "pairing": calibration.RGB_PAIRING}
+        splits = {"ids": {"score": split["meta_val_ids"], "train": split["meta_train_ids"]}}
+        real_rgb = calibration.contrast_diagnostic
+        for all_fail in (False, True):
+            with self.subTest(all_fail=all_fail):
+                path = output / ("fail" if all_fail else "pass")
+                calls = []
+
+                def train_rgb(*args, **kwargs):
+                    report = real_rgb(*args, **kwargs)
+                    calls.append(report)
+                    if len(calls) == 1 or all_fail:
+                        report["separated_arms"] = ["random"]
+                    return report
+
+                kwargs = {"reference": reference, "pair_seed": 0, "score_ids": ids_path}
+                with patch.object(runner, "load_design", return_value=(design, splits, {"ids": splits["ids"]["score"]})), \
+                        patch.object(runner, "split_payload", return_value=splits), \
+                        patch.object(runner, "_label_counts", return_value={}) as label_counts, \
+                        patch.object(calibration, "training_iqr", return_value={"2": 0.2}), \
+                        patch.object(calibration, "build_matched_plan", wraps=calibration.build_matched_plan) as train_pairs, \
+                        patch.object(calibration, "contrast_diagnostic", side_effect=train_rgb), \
+                        patch.object(runner, "build_matched_plan", wraps=runner.build_matched_plan) as score_pairs, \
+                        patch.object(runner, "load_c0_model", side_effect=AssertionError("preflight forwarded")):
+                    result = runner.preflight(self.root / "settings.yaml", path, **kwargs)
+                    locked = read_json(path / "calibration.json")
+                    expected = [0.05, 0.10, 0.20] if all_fail else [0.05, 0.10]
+                    self.assertEqual([trial["alpha"] for trial in locked["trials"]], expected)
+                    self.assertEqual([call.args[1] for call in train_pairs.call_args_list],
+                                     [split["meta_train_ids"]] * len(expected))
+                    if all_fail:
+                        score_pairs.assert_not_called()
+                        label_counts.assert_not_called()
+                        self.assertEqual(result["status"], "coverage_only")
+                        self.assertNotIn("meta_val", result["reports"])
+                        self.assertIsNone(locked["selected_alpha"])
+                        self.assertFalse((path / "protocol.json").exists())
+                        continue
+                    self.assertEqual(locked["selected_alpha"], 0.10)
+                    self.assertEqual(score_pairs.call_args.args[1], split["meta_val_ids"])
+                    self.assertEqual(score_pairs.call_args.kwargs["tolerance_by_gap"], locked["tolerance_by_gap"])
+                    locked_protocol, _ = runner._open_protocol(path)
+                    self.assertEqual(locked_protocol, result)
+                    coverage = read_json(path / "coverage.json")
+                    self.assertNotEqual(coverage["reports"]["meta_train"], old_train)
+                    sampling = result["semantic"]["resampling"]
+                    self.assertEqual(sampling["reference_meta_train_report_hash"], content_hash(old_train))
+                    self.assertEqual(sampling["meta_train_report_hash"], content_hash(coverage["reports"]["meta_train"]))
+                    self.assertEqual(runner.preflight(self.root / "settings.yaml", path, **kwargs), result)
+                    self.assertEqual(train_pairs.call_count, len(expected))
+                    write_json(path / "calibration.json", {**locked, "selected_alpha": 0.20})
+                    with self.assertRaisesRegex(ValueError, "calibration.*differ"):
+                        runner._open_protocol(path)
 
     def test_reference_rejects_tampered_coverage_and_input_drift(self):
         reference, _, semantic = self.prepare_reference()

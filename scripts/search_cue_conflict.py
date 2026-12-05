@@ -22,7 +22,7 @@ def main(argv=None):
     preflight.add_argument("--output", type=Path, required=True)
     preflight.add_argument("--reference", type=Path, help="Ready seed-0 protocol directory for fixed contrast bins")
     preflight.add_argument("--pair-seed", type=int, help="Resample meta-val with this seed (requires --reference)")
-    preflight.add_argument("--score-ids", type=Path, help="Use the registered v2 500-image scoring subset")
+    preflight.add_argument("--score-ids", type=Path, help="Use the registered 500-image scoring subset and pairing protocol")
     preflight.add_argument("--dataset-root", type=Path, help="Local PASCAL root override")
     score = commands.add_parser("score", help="Score the locked candidates and resume from complete records")
     score.add_argument("--protocol", type=Path, required=True)
@@ -37,6 +37,8 @@ def main(argv=None):
     lock.add_argument("--suites", choices=("B", "B,C"), required=True)
     lock.add_argument("--cfg", type=Path, default=Path(design.DEFAULT_CFG))
     lock.add_argument("--dataset-root", type=Path, help="Local PASCAL root override")
+    lock.add_argument("--pairing", choices=(design.RGB_PAIRING["name"],),
+                      help="Register the training-calibrated RGB gap rule in a new experiment directory")
     lock.add_argument("--development-modes", nargs="*", default=(), help="Additional structures seen during development")
     lock.add_argument("--output", type=Path, required=True)
     replay = commands.add_parser("replay", help="Exercise the v2 policy on archived A scores")

@@ -10,6 +10,7 @@ from kernel_stage_search.cli import load_config
 from kernel_stage_search.data import load_source_split
 from kernel_stage_search.protocol import content_hash, file_hash, read_json, resolve_path
 
+from .calibration import RGB_PAIRING
 from .protocol import ALL_MODES, PILOT_MODES, _settings, write_locked
 
 
@@ -53,9 +54,11 @@ def _suite_specs(names):
     return suites
 
 
-def lock_design(suites, output, cfg=DEFAULT_CFG, dataset_root=None, development_modes=()):
+def lock_design(suites, output, cfg=DEFAULT_CFG, dataset_root=None, development_modes=(), pairing=None):
     if suites not in ("B", "B,C"):
         raise ValueError("Register B or B,C before collecting any prospective scores")
+    if pairing is not None and pairing != RGB_PAIRING["name"]:
+        raise ValueError(f"Unknown pairing protocol: {pairing}")
     known = set(PILOT_MODES) | set(development_modes)
     if known - set(ALL_MODES):
         raise ValueError("Unknown development mode")
@@ -78,6 +81,8 @@ def lock_design(suites, output, cfg=DEFAULT_CFG, dataset_root=None, development_
               "gp": {"kernel": "exp(-Hamming)", "noise_variance": 1e-6, "ucb_beta": 2.0},
               "targets": TARGETS, "development_modes": [mode for mode in ALL_MODES if mode in known],
               "input_hashes": {"settings": file_hash(cfg), "source_split": file_hash(resolve_path(settings["source_split"]))}}
+    if pairing is not None:
+        record["pairing"] = RGB_PAIRING
     design = {**record, "design_hash": content_hash(record)}
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)

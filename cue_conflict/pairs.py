@@ -144,9 +144,77 @@ def _interior(labels, tasks, lattice, step, rows, settings):
     return interior
 
 
+def _contrast_bounds(sorted_values, centers, tolerance):
+    # Round the search outward, then remove any boundary values that fail the exact predicate.
+    left = np.searchsorted(sorted_values, np.nextafter(centers - tolerance, -np.inf), side="left")
+    right = np.searchsorted(sorted_values, np.nextafter(centers + tolerance, np.inf), side="right")
+    for boundary, side in ((left, "right"), (right, "left")):
+        while True:
+            edge = boundary if side == "right" else boundary - 1
+            values = sorted_values[np.clip(edge, 0, len(sorted_values) - 1)]
+            invalid = (left < right) & (np.abs(values - centers) > tolerance)
+            if not invalid.any():
+                break
+            boundary[invalid] = np.searchsorted(sorted_values, values[invalid], side=side)
+    return left, right
+
+
+def _available(pool, original, used):
+    return pool[~np.isin(pool, [original, *used])]
+
+
+def _bounded_control(lattice, positive, negative, positive_pool, negative_pool, rng,
+                     replace_positive, replace_negative, used, tolerance):
+    contrast = lattice.contrast
+    if not replace_positive and not replace_negative:
+        return (positive, negative) if abs(contrast[positive] - contrast[negative]) <= tolerance else None
+    pools = (positive_pool, negative_pool)
+    original = (positive, negative)
+    replaces = (replace_positive, replace_negative)
+    if any(replace and not len(pool) for pool, replace in zip(pools, replaces)):
+        return None
+    # Conditioning a uniform draw on eligibility keeps the ordinary control uniform.
+    for _ in range(16):
+        a, b = (int(rng.choice(pool)) if replace else index
+                for pool, index, replace in zip(pools, original, replaces))
+        if ((replace_positive and (a == positive or a in used[0]))
+                or (replace_negative and (b == negative or b in used[1]))):
+            continue
+        if abs(contrast[a] - contrast[b]) <= tolerance:
+            return a, b
+
+    # Count feasible ordered replacements without materializing the Cartesian product.
+    left, right = (_available(pool, index, used[role]) if replace else np.array([index])
+                   for role, (pool, index, replace) in enumerate(zip(pools, original, replaces)))
+    if not len(left) or not len(right):
+        return None
+    right = right[np.argsort(contrast[right], kind="stable")]
+    start, stop = _contrast_bounds(contrast[right], contrast[left], tolerance)
+    cumulative = np.cumsum(stop - start)
+    if not cumulative[-1]:
+        return None
+    slot = int(rng.integers(cumulative[-1]))
+    index = int(np.searchsorted(cumulative, slot, side="right"))
+    offset = slot if index == 0 else slot - cumulative[index - 1]
+    return int(left[index]), int(right[start[index] + offset])
+
+
 def build_random_control(lattice, task, partner, positive, negative, positive_pool, negative_pool, rng,
-                         *, replace_positive, replace_negative, used, interior=False):
+                         *, replace_positive, replace_negative, used, interior=False, tolerance=None):
     """Draw replacements on target relation and joint endpoint validity within the locked stratum."""
+    if tolerance is not None:
+        selected = _bounded_control(lattice, positive, negative, positive_pool, negative_pool, rng,
+                                    replace_positive, replace_negative, used, tolerance)
+        if selected is None:
+            return None
+        result = {}
+        for role, index, replaced, previous in zip(("positive", "distractor"), selected,
+                                                   (replace_positive, replace_negative), used):
+            if replaced:
+                previous.add(index)
+            result[role] = lattice.describe(index, task, partner, role == "distractor" and interior)
+            result[role]["replaced"] = replaced
+        return result
     result = {}
     for role, index, pool, replace, previous in (
         ("positive", positive, positive_pool, replace_positive, used[0]),
@@ -166,7 +234,7 @@ def build_random_control(lattice, task, partner, positive, negative, positive_po
     return result
 
 
-def _stratum_matches(lattice, indices, task, partner, inside, pools):
+def _stratum_matches(lattice, indices, task, partner, inside, pools, bounded=False):
     target, other = (lattice.relations[key][indices] for key in (task, partner))
     valid = (target != INVALID) & (other != INVALID)
     positive_pool = indices[valid & (target == CHANGED)]
@@ -191,13 +259,89 @@ def _stratum_matches(lattice, indices, task, partner, inside, pools):
         if partner_count > 0:
             yield (task, positive_kind, "partner"), (positive, positive_pool, negative_pool, {False: (partner_count, partner_only)})
         interior_count = min(capacity, len(interior))
-        exterior_count = min(capacity - interior_count, len(exterior))
+        exterior_count = min(capacity if bounded else capacity - interior_count, len(exterior))
         if interior_count or exterior_count:
             yield (task, positive_kind, "texture"), (positive, positive_pool, negative_pool,
                                                       {True: (interior_count, interior), False: (exterior_count, exterior)})
 
 
-def _draw_image_matches(name, cell, partner, strata, cap, rng):
+def _comparison(name, cell, partner, lattice, bucket, conflict, control):
+    return {"image_id": name, "task": cell[0], "partner": partner, "cell": list(cell),
+            "direction": lattice.direction, "gap": lattice.gap, "contrast_bin": bucket,
+            "conflict": conflict, "random": control,
+            "contrast_difference": {arm: pairs["positive"]["contrast"] - pairs["distractor"]["contrast"]
+                                    for arm, pairs in (("conflict", conflict), ("random", control))}}
+
+
+def _bounded_stratum(entry, name, cell, partner, interior, tolerance, used, rng):
+    lattice, bucket, positives, positive_pool, negative_pool, matches = entry
+    task, positive_kind, distractor_kind = cell
+    negatives = matches[interior][1]
+    negatives = negatives[np.argsort(lattice.contrast[negatives], kind="stable")]
+    ordered_positives = rng.permutation(positives)
+    start, stop = _contrast_bounds(lattice.contrast[negatives], lattice.contrast[ordered_positives], tolerance)
+    used_positive, used_negative, used_control = used
+    for a, left, right in zip(ordered_positives, start, stop):
+        if a in used_positive or left == right:
+            continue
+        candidates = negatives[left:right]
+        private = bool(used_negative)
+        if private:
+            candidates = candidates[~np.isin(candidates, list(used_negative))]
+        # Shuffle lazily. Most positives accept the first uniformly drawn distractor.
+        for last in range(len(candidates) - 1, -1, -1):
+            choice = int(rng.integers(last + 1))
+            b = candidates[choice]
+            control = build_random_control(lattice, task, partner, a, b, positive_pool, negative_pool, rng,
+                                           replace_positive=positive_kind == "unique",
+                                           replace_negative=distractor_kind == "partner",
+                                           used=used_control, interior=interior, tolerance=tolerance)
+            if control is not None:
+                used_positive.add(a)
+                used_negative.add(b)
+                conflict = {"positive": lattice.describe(a, task, partner),
+                            "distractor": lattice.describe(b, task, partner, interior)}
+                yield _comparison(name, cell, partner, lattice, bucket, conflict, control)
+                break
+            if not private:
+                # Use a private array on the rare retry path; never reorder the sorted pool.
+                candidates = candidates.copy()
+                private = True
+            candidates[choice] = candidates[last]
+
+
+def _draw_bounded_image_matches(name, cell, partner, strata, cap, rng, tolerance_by_gap):
+    if not strata:
+        return []
+    rows = []
+    # An interior and exterior draw in one stratum share the same used endpoints.
+    ledgers = defaultdict(lambda: (set(), set(), (set(), set())))
+    for interior in (True, False):
+        weights = [entry[-1].get(interior, (0,))[0] for entry in strata]
+        draws = {}
+        count = 0
+        while count < cap:
+            cumulative = np.cumsum(weights)
+            if not cumulative[-1]:
+                break
+            index = int(np.searchsorted(cumulative, rng.integers(cumulative[-1]), side="right"))
+            entry = strata[index]
+            if index not in draws:
+                draws[index] = _bounded_stratum(entry, name, cell, partner, interior,
+                                                 tolerance_by_gap[str(entry[0].gap)], ledgers[index], rng)
+            row = next(draws[index], None)
+            if row is None:
+                weights[index] = 0
+                continue
+            rows.append(row)
+            weights[index] -= 1
+            count += 1
+    return rows
+
+
+def _draw_image_matches(name, cell, partner, strata, cap, rng, tolerance_by_gap=None):
+    if tolerance_by_gap is not None:
+        return _draw_bounded_image_matches(name, cell, partner, strata, cap, rng, tolerance_by_gap)
     # Sample conceptual rows across strata, then construct only the retained comparisons.
     selected = defaultdict(dict)
     for interior in (True, False):
@@ -222,15 +366,11 @@ def _draw_image_matches(name, cell, partner, strata, cap, rng):
                 control = build_random_control(lattice, task, partner, a, b, positive_pool, negative_pool, rng,
                     replace_positive=positive_kind == "unique", replace_negative=distractor_kind == "partner",
                     used=used, interior=interior)
-                records.append({"image_id": name, "task": task, "partner": partner, "cell": list(cell),
-                                "direction": lattice.direction, "gap": lattice.gap, "contrast_bin": bucket,
-                                "conflict": conflict, "random": control,
-                                "contrast_difference": {arm: pairs["positive"]["contrast"] - pairs["distractor"]["contrast"]
-                                                        for arm, pairs in (("conflict", conflict), ("random", control))}})
+                records.append(_comparison(name, cell, partner, lattice, bucket, conflict, control))
     return records
 
 
-def _image_pools(name, sample, partners, settings, bins, rng, pools, match_counts):
+def _image_pools(name, sample, partners, settings, bins, rng, pools, match_counts, tolerance_by_gap):
     rgb = _local_rgb(sample["image"])
     labels = {task: valid_labels(task, sample[task]) for task in TASKS}
     if any(mask.shape != rgb.shape[-2:] for _, mask in labels.values()):
@@ -262,12 +402,13 @@ def _image_pools(name, sample, partners, settings, bins, rng, pools, match_count
                 is_texture_bin = contrasts[indices[0]] >= definition["texture_minimum"]
                 for task, partner in partners.items():
                     inside = interiors[frozenset((task, partner))] if is_texture_bin else None
-                    for cell, entry in _stratum_matches(lattice, indices, task, partner, inside, pools[task]):
+                    for cell, entry in _stratum_matches(lattice, indices, task, partner, inside, pools[task],
+                                                        bounded=tolerance_by_gap is not None):
                         strata[cell].append((lattice, bucket, *entry))
                         match_counts[cell].update({"total": sum(count for count, _ in entry[-1].values()),
                                                   "interior": entry[-1].get(True, (0,))[0]})
     cap = settings["max_comparisons_per_image_cell"]
-    return {cell: _draw_image_matches(name, cell, partners[cell[0]], entries, cap, rng)
+    return {cell: _draw_image_matches(name, cell, partners[cell[0]], entries, cap, rng, tolerance_by_gap)
             for cell, entries in strata.items()}
 
 
@@ -328,13 +469,16 @@ def _replacement_coverage(records):
     return report
 
 
-def build_matched_plan(dataset, ids, partners, settings, bins):
+def build_matched_plan(dataset, ids, partners, settings, bins, *, tolerance_by_gap=None):
     """Build one immutable list of records, including random controls, and diagnose all 16 quota cells."""
+    if tolerance_by_gap is not None and (set(tolerance_by_gap) != set(bins)
+            or any(not math.isfinite(value) or value < 0 for value in tolerance_by_gap.values())):
+        raise ValueError("Expected a nonnegative finite RGB tolerance for every gap")
     rng = np.random.default_rng(settings["seed"])
     per_cell, pools, matches = defaultdict(dict), defaultdict(Counter), defaultdict(Counter)
     fingerprints, shapes = {}, {}
     for name, sample in _samples(dataset, ids):
-        rows = _image_pools(name, sample, partners, settings, bins, rng, pools, matches)
+        rows = _image_pools(name, sample, partners, settings, bins, rng, pools, matches, tolerance_by_gap)
         if rows:
             fingerprints[name] = sample_fingerprint(sample)
             shapes[name] = list(sample["image"].shape[-2:])
@@ -346,7 +490,8 @@ def build_matched_plan(dataset, ids, partners, settings, bins):
     for cell in CELLS:
         texture = cell[2] == "texture"
         min_interior = math.ceil(quota * settings["min_interior_texture_fraction"]) if texture else 0
-        selected, counts = _select(per_cell[cell], quota, min_images, cap, min_interior, rng)
+        image_rows = per_cell[cell]
+        selected, counts = _select(image_rows, quota, min_images, cap, min_interior, rng)
         inside = sum(r["conflict"]["distractor"]["interior_texture"] for r in selected)
         deficits = {"comparisons": quota - len(selected), "images": max(0, min_images - len(counts)),
                     "interior_texture": max(0, min_interior - inside)}
@@ -361,6 +506,8 @@ def build_matched_plan(dataset, ids, partners, settings, bins):
             "directions": dict(Counter(row["direction"] for row in selected)),
             "random_replacements": _replacement_coverage(selected),
             **{arm: _arm_coverage(selected, arm) for arm in ("conflict", "random")}}
+        if tolerance_by_gap is not None:
+            cells[cell_key]["sampled_joint_matches"] = sum(map(len, image_rows.values()))
         records.extend(selected)
     used_images = {row["image_id"] for row in records}
     image_ids = [name for name in ids if name in used_images]
@@ -370,4 +517,6 @@ def build_matched_plan(dataset, ids, partners, settings, bins):
                 "images_scanned": len(ids), "independent_images": len(image_ids), "contrast_bins": bins,
                 "candidate_pools": {task: dict(pools[task]) for task in TASKS}, "cells": cells,
                 "random_replacements": _replacement_coverage(records)}
+    if tolerance_by_gap is not None:
+        coverage["tolerance_by_gap"] = tolerance_by_gap
     return plan, coverage

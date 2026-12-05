@@ -245,7 +245,9 @@ def search(design, protocol, suite):
     root.mkdir(parents=True, exist_ok=True)
     manifest, plan = _open_protocol(Path(protocol))
     binding = {key: registration[key] for key in ("design_hash", "split_hash", "score_ids_hash")}
-    if manifest["semantic"].get("design") != binding or not set(plan["image_ids"]).issubset(score_ids["ids"]):
+    semantic = manifest["semantic"]
+    if (semantic.get("design") != binding or not set(plan["image_ids"]).issubset(score_ids["ids"])
+            or semantic.get("resampling", {}).get("pairing") != registration.get("pairing")):
         raise ValueError("The scoring protocol does not match the registered scoring IDs")
     with FileLock(parent / ".search.lock", timeout=0):
         scorer = CandidateScorer(parent, manifest, plan)
