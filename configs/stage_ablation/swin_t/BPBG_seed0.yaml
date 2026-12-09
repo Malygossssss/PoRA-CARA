@@ -1,0 +1,11 @@
+BASE:
+- resolved_baseline.yaml
+MODEL:
+  NAME: swin_t_cue_conflict_formal_BPBG_seed0
+  STAGE_ABLATION:
+    MODES:
+    - B
+    - P
+    - B
+    - G
+SEED: 0
